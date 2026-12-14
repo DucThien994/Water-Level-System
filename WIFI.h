@@ -3,17 +3,12 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include "secrets.h"  // WIFI_SSID / WIFI_PASSWORD, not committed (see secrets_example.h)
 
 class WIFI_MANAGER {
 private:
-  //  const char* TenWiFi = "KANA";
-  //  const char* MatKhauWiFi = "34thongnhat";
-  // const char* TenWiFi = "Thuc Coffee";
-  // const char* MatKhauWiFi = "18006230";
-  const char* TenWiFi = "Monkey 2";
-  const char* MatKhauWiFi = "quancomnho31@";
-  // const char* TenWiFi = "Nguyễn Đức Thiện";
-  // const char* MatKhauWiFi = "ThePyngu";
+  const char* TenWiFi = WIFI_SSID;
+  const char* MatKhauWiFi = WIFI_PASSWORD;
 
 public:
   void KetNoiWiFi(int ThoiGianChoKetNoi);

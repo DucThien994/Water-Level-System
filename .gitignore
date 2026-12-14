@@ -1,0 +1,7 @@
+# Local Wi-Fi credentials: copy secrets_example.h to secrets.h and fill it in
+secrets.h
+
+# Build output
+build/
+*.bin
+*.elf

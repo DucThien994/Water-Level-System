@@ -1,77 +1,104 @@
-# 💧 IoT-based Dual-Core Smart Water Level Monitoring & Control System
+# IoT Dual-Core Water Level Monitoring System (ESP32)
 
-An embedded IoT system built on the **ESP32 Dual-Core SoC** designed for real-time liquid level monitoring, automated threshold alerting, and remote telemetry dashboard over local Wi-Fi networks.
+ESP32 firmware that measures the water level in a tank with an ultrasonic sensor, raises HIGH/LOW level alarms, shows the level on an OLED and serves a live dashboard over the local Wi-Fi network.
 
-[![Watch the Demo Video](https://img.shields.io/badge/YouTube-Demo%20Video-red?logo=youtube)](https://www.youtube.com/watch?v=W6BsUYRWWLE)
-[![Platform: ESP32](https://img.shields.io/badge/Platform-ESP32-green.svg)](https://www.espressif.com/en/products/socs/esp32)
+[![Demo video](https://img.shields.io/badge/YouTube-Demo%20video-red?logo=youtube)](https://www.youtube.com/watch?v=W6BsUYRWWLE&t=59s)
 
----
+Demo: https://www.youtube.com/watch?v=W6BsUYRWWLE&t=59s
 
-## 📌 Project Overview
+## Features
 
-This project provides an end-to-end embedded IoT solution for monitoring water tanks and industrial reservoirs. Utilizing the dual-core capability of the **ESP32**, time-critical tasks (ultrasonic measurement, digital signal filtering, local OLED rendering, alarm actuation) are isolated from network-heavy operations (Wi-Fi management, time synchronization, asynchronous AJAX HTTP Web Server).
+- **Dual-core FreeRTOS layout**: network work on Core 0, real-time sensing and UI on Core 1 (see [Architecture](#architecture)).
+- **Ultrasonic level measurement** with a 40 ms echo timeout, a 5-sample median filter against surface ripples, and range validation.
+- **Alarms with hysteresis**: HIGH (overflow) and LOW (dry-run) thresholds drive an alarm LED and a transistor output.
+- **Sensor fault detection**: 3 lost echoes in a row put the system in `FAULT` instead of reporting an empty tank.
+- **OLED dashboard** (SH1106 128x64, I2C Fast-mode 400 kHz): level bar, %, level, distance, status, Wi-Fi RSSI, time.
+- **Web dashboard**: page at `/`, live values polled every 500 ms (AJAX) from `/readings`.
+- **NTP time** (UTC+7) and automatic Wi-Fi reconnect.
 
----
+## Hardware
 
-## 🚀 Key Features
-
-* **Multi-Threaded Architecture (FreeRTOS Dual-Core)**:
-  * **Core 0**: Dedicated background task for Wi-Fi connection health, auto-reconnection logic, RSSI tracking, and RTC network time synchronization.
-  * **Core 1**: Real-time ultrasonic pulse timing, outlier filtering, threshold detection, OLED screen update, and HTTP client request handling.
-* **Non-Blocking Embedded Web Server**:
-  * Built-in HTTP server hosting a responsive web dashboard with live visual status indicators.
-  * Real-time telemetry updates using asynchronous **AJAX polling (XMLHttpRequest)** without reloading the webpage.
-* **Robust Signal Processing**:
-  * 40ms microsecond-level timeout protection preventing system lockups on lost ultrasonic echoes.
-  * Noise rejection and outlier filtering algorithm to eliminate water surface disturbance anomalies.
-* **Local Real-Time Dashboard**:
-  * High-speed I2C communication (400kHz Fast-Mode) with SSD1306 0.96" OLED display.
-  * Real-time display of water height (cm), percentage (%), Wi-Fi RSSI strength, and timestamp.
-* **Actuation & Safety Control**:
-  * Transistor/Relay switching for pump/valve control with automatic HIGH/LOW overflow/dry-run alarms.
-
----
-
-## 🛠️ Hardware & Pinout Configuration
-
-| Component | Interface / Pin | ESP32 GPIO | Description |
+| Component | Signal | ESP32 GPIO | Note |
 | :--- | :--- | :--- | :--- |
-| **Ultrasonic Sensor (JSN-SR04M / HC-SR04)** | `TRIG` | `GPIO 5` | Trigger ultrasonic pulse (10µs pulse) |
-| | `ECHO` | `GPIO 18` | Echo time measurement |
-| **OLED Display (SSD1306 128x64)** | `SDA` | `GPIO 33` | I2C Data line (400 kHz) |
-| | `SCL` | `GPIO 32` | I2C Clock line (400 kHz) |
-| **Alert LED / Buzzer** | `Digital Out` | `GPIO 2` | Visual / Acoustic alarm indicator |
-| **Actuator / Pump Driver (Transistor)** | `Base` | `GPIO 13` | High-current load switching |
+| Ultrasonic sensor (JSN-SR04M) | TRIG | 27 | 10 µs trigger pulse |
+| | ECHO | 26 | echo pulse width = round-trip time |
+| OLED 1.3" SH1106 128x64 | SDA | 33 | I2C, address 0x3C, 400 kHz |
+| | SCL | 32 | |
+| Alarm LED | out | 14 | on during HIGH/LOW, blinks on FAULT |
+| Transistor (alarm output) | base | 13 | on during HIGH/LOW |
+| Transistor emitter return | out | 12 | held LOW |
 
----
+Tank geometry and thresholds are in `main.h`:
 
-## 📂 Software Architecture & OOP Structure
+| Constant | Value |
+| :--- | :--- |
+| Sensor height above tank bottom | 150 cm |
+| Max water depth | 130 cm |
+| HIGH alarm | ≥ 115 cm |
+| LOW alarm | ≤ 40 cm |
+| Hysteresis | 2 cm |
 
-The codebase is organized following Object-Oriented Programming (OOP) principles:
+## Architecture
 
 ```
-Water-Level-System/
-├── main.cpp          # System initialization, FreeRTOS tasks, and main execution loop
-├── main.h            # Pin definitions, system parameters, and global configs
-├── Ultrasonic.cpp/.h # Ultrasonic driver with noise filtering & timeout safeguards
-├── WIFI.cpp/.h       # Wi-Fi connection manager & RSSI calculation
-├── Website.cpp/.h    # Web server handlers & dynamic HTML/AJAX generation
-├── RTC.cpp/.h        # Real-time clock & NTP time synchronization
-├── oled.cpp/.h       # OLED SSD1306 I2C display UI engine
-└── README.md         # Project documentation
+            Core 0                                  Core 1 (Arduino loop)
+ +------------------------------+        +----------------------------------------+
+ | netTask (every 500 ms)       |        | every 500 ms:                           |
+ |  - Wi-Fi reconnect (10 s)    |        |  - ultrasonic read (timeout 40 ms)      |
+ |  - RSSI                      |        |  - median filter -> level, %            |
+ |  - NTP sync (may block ~1 s) |        |  - status + alarm outputs               |
+ +--------------+---------------+        |  - OLED frame                           |
+                |   NetStatus            | always:                                 |
+                +---- (mutex) ---------->|  - server.handleClient()  (/, /readings)|
+                                         +----------------------------------------+
 ```
 
----
+- NTP and reconnect calls can block, so they live on Core 0 and never delay sampling.
+- The only data crossing cores (`NetStatus`: Wi-Fi state, RSSI, time) is copied under a FreeRTOS mutex.
+- Telemetry for the web page is produced and served on Core 1, so it needs no lock.
 
-## 🌐 Web Telemetry Dashboard
+### Level status logic
 
-The embedded HTTP server delivers a web dashboard accessible from any browser on the local network:
-* **Endpoint `/`**: Serves responsive HTML/CSS dashboard with live metric cards.
-* **Endpoint `/readings`**: Returns real-time CSV telemetry data (`[WaterLevel%],[LED_State],[Status]`) consumed by client-side JavaScript.
+| Status | Condition | Alarm LED | Output (GPIO 13) |
+| :--- | :--- | :--- | :--- |
+| `NORMAL` | between thresholds | off | off |
+| `HIGH` | level ≥ 115 cm (clears below 113 cm) | on | on |
+| `LOW` | level ≤ 40 cm (clears above 42 cm) | on | on |
+| `FAULT` | 3 consecutive lost or out-of-range echoes | blinking | off |
 
----
+In `FAULT` the last good level is kept on screen. A lost echo is never treated as 0 cm, which would otherwise trigger a false dry-run alarm.
 
-## 🎥 Video Demonstration
+## Code structure
 
-Click the link below to watch the physical prototype in action:
-* 📺 **[YouTube Demo: Smart Water Level Monitoring System](https://www.youtube.com/watch?v=W6BsUYRWWLE)**
+```
+Water_Level.ino     setup()/loop() -> system_init()/system_loop()
+main.h / main.cpp   pins, thresholds, task layout, status logic
+Ultrasonic.*        sensor driver (wrap-safe timeout) + MedianFilter5
+WIFI.*              Wi-Fi connection and non-blocking reconnect
+NtpTime.*           NTP client -> DateTime
+oled.*              SH1106 rendering
+Website.*           HTTP server: dashboard page and /readings
+secrets_example.h   template for Wi-Fi credentials
+```
+
+## Web endpoints
+
+| Endpoint | Response |
+| :--- | :--- |
+| `/` | HTML dashboard |
+| `/readings` | CSV `percent,ON|OFF,STATUS`, e.g. `62.3,OFF,NORMAL` |
+
+## Build and flash
+
+1. Arduino IDE 2.x with the **esp32** board package (Espressif), board **ESP32 Dev Module**.
+2. Libraries (Library Manager): **Adafruit SH110X**, **Adafruit GFX Library**, **NTPClient** (Fabrice Weinberg).
+3. The sketch folder must be named `Water_Level` to match `Water_Level.ino`.
+4. Copy `secrets_example.h` to `secrets.h` and set your Wi-Fi SSID and password. `secrets.h` is git-ignored.
+5. Upload, then open Serial Monitor at 115200 baud to see the IP address and live readings.
+
+## Known limitations
+
+- The echo is timed by polling, so one reading can occupy Core 1 for up to 40 ms. Interrupt-based capture (or RMT) would free the loop.
+- Speed of sound is fixed at 343 m/s (about 20 °C); there is no temperature compensation.
+- GPIO 13 is a single alarm output for both HIGH and LOW. A real pump controller would need separate start/stop logic.
+- The dashboard loads fonts and icons from public CDNs, so the browser needs internet access for full styling.

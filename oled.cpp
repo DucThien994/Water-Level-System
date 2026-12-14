@@ -1,166 +1,106 @@
 #include "oled.h"
 
-OLED_DISPLAY::OLED_DISPLAY() {
-  // &wire là dùng cổng I2C để giao tiếp
-  // -1 là không dùng nút reset riêng 
-  display = new Adafruit_SH1106G(128, 64, &Wire, -1);
-  displayFound = false;
-}
+// Keep the bus at 400 kHz (I2C Fast-mode) both during and after transfers.
+// The library default drops the bus back to 100 kHz after each transfer.
+static const uint32_t I2C_FAST_MODE_HZ = 400000;
+static const uint8_t OLED_I2C_ADDR = 0x3C;
 
-bool OLED_DISPLAY::begin() {
-  Serial.println("Khoi tao OLED SH1106G...");
+// Level bar geometry (pixels)
+static const int BAR_X = 14, BAR_Y = 0, BAR_W = 100, BAR_H = 20;
+static const int PCT_TEXT_X = 28, PCT_CHAR_W = 12;  // text size 2 = 12 px per character
 
-  for (int i = 0; i < 5; i++) {
-    if (display->begin(0x3C, true)) {
-      displayFound = true;
-      Serial.println("OLED SH1106G khoi tao THANH CONG!");
-      break;
-    }
+OledDisplay::OledDisplay()
+    : display(128, 64, &Wire, -1, I2C_FAST_MODE_HZ, I2C_FAST_MODE_HZ) {}
+
+bool OledDisplay::begin() {
+  Serial.println("Initializing OLED SH1106...");
+
+  for (int attempt = 0; attempt < 5 && !found; attempt++) {
+    found = display.begin(OLED_I2C_ADDR, true);
   }
-
-  if (!displayFound) {
-    Serial.println("LOI: Khong tim thay OLED SH1106G tai dia chi 0x3C");
+  if (!found) {
+    Serial.println("ERROR: OLED SH1106 not found at 0x3C");
     return false;
   }
-  
-  display->clearDisplay();    
-  display->setTextSize(1);    // 6x8 pixels
-  display->setTextColor(SH110X_WHITE, SH110X_BLACK);    // chữ chữ trắng nền đen 
-  display->setCursor(0, 20);  // vị trí hiển thị // (x = 0; y = 20)
-  display->println("WATER LEVEL SYSTEM");     // in ra chữ tại vị trí (0, 20)
-  display->setCursor(20, 40); // xét tiếp vị trí tiếp theo
-  display->println("STARTING...");  // in ra dòng chữ tại vị trí (20, 40)
-  display->display();         // hiển thị 
-  delay(2000);
+  Serial.println("OLED SH1106 initialized");
 
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SH110X_WHITE, SH110X_BLACK);
+  display.setCursor(0, 20);
+  display.println("WATER LEVEL SYSTEM");
+  display.setCursor(20, 40);
+  display.println("STARTING...");
+  display.display();
+  delay(2000);
   return true;
 }
 
-void OLED_DISPLAY::clear() {
-  if (displayFound) display->clearDisplay();
-}
+void OledDisplay::drawLevelBar(float percent) {
+  const int fillW = (int)(constrain(percent, 0.0f, 100.0f) * (BAR_W - 4) / 100.0f);
+  display.drawRect(BAR_X, BAR_Y, BAR_W, BAR_H, SH110X_WHITE);
+  display.fillRect(BAR_X + 2, BAR_Y + 2, fillW, BAR_H - 4, SH110X_WHITE);
 
-void OLED_DISPLAY::showWaterLevel(float waterLevel, float percent, float distance, 
-                                  bool wifiConnected, int rssi, String status) {
-  if (!displayFound) return;
-
-  display->clearDisplay();
-  display->setTextSize(1);
-  display->setTextColor(SH110X_WHITE);
-
-  // Bar level 
-  int barX = 14, barY = 0, barW = 100, barH = 20;
-  display->drawRect(barX, barY, barW, barH, SH110X_WHITE);
-  int temp = (int)(constrain(percent, 0, 100) * (barW - 4) / 100.0);
-  display->fillRect(barX + 2, barY + 2, temp, barH - 4, SH110X_WHITE);
-
-  // % hihi được rồi nèeeeeeeeeeeeee fuck 
-  char buf[20];
-
+  // Percentage drawn over the bar: each character is inverted (black on white)
+  // when more than half of it sits on the filled part, so it stays readable.
+  char buf[12];
   snprintf(buf, sizeof(buf), "%.1f%%", percent);
-  display->setTextSize(2);
+  display.setTextSize(2);
+  const size_t len = strlen(buf);
+  for (size_t i = 0; i < len; i++) {
+    const int charLeft = PCT_TEXT_X + (int)i * PCT_CHAR_W;
+    const int overlapStart = max(charLeft, BAR_X + 2);
+    const int overlapEnd = min(charLeft + PCT_CHAR_W, BAR_X + 2 + fillW);
+    const int overlap = max(0, overlapEnd - overlapStart);
 
-  int fillWidth = (int)(constrain(percent, 0, 100) * (barW - 4) / 100.0);
-
-  // VẼ THANH TIẾN TRÌNH
-  display->drawRect(barX, barY, barW, barH, SH110X_WHITE);
-  display->fillRect(barX + 2, barY + 2, fillWidth, barH - 4, SH110X_WHITE);
-
-  int textStartX = 28;
-  int charWidth = 12;
-  
-  for (int i = 0; i < strlen(buf); i++) {
-    int charX = textStartX + (i * charWidth);
-    int charLeft = charX;
-    int charRight = charX + charWidth;
-
-    // Tính phần trăm ký tự nằm trên phần được tô
-    int overlapStart = max(charLeft, barX + 2);
-    int overlapEnd = min(charRight, barX + 2 + fillWidth);
-    int overlapWidth = max(0, overlapEnd - overlapStart);
-    float overlapPercent = (float)overlapWidth / charWidth;
-
-    // Quyết định màu dựa trên phần trăm overlap
-    if (overlapPercent > 0.5) {
-      // >50% ký tự nằm trên phần tô -> chữ ĐEN trên nền TRẮNG
-      display->setTextColor(SH110X_BLACK, SH110X_WHITE);
+    if (overlap * 2 > PCT_CHAR_W) {
+      display.setTextColor(SH110X_BLACK, SH110X_WHITE);
     } else {
-      // <=50% ký tự nằm trên phần tô -> chữ TRẮNG trên nền ĐEN
-      display->setTextColor(SH110X_WHITE, SH110X_BLACK);
+      display.setTextColor(SH110X_WHITE, SH110X_BLACK);
     }
-
-    display->setCursor(charX, 3);
-    display->write(buf[i]);
+    display.setCursor(charLeft, 3);
+    display.write(buf[i]);
   }
-
-  // ĐẶT LẠI MÀU CHO CÁC TEXT SAU
-  display->setTextColor(SH110X_WHITE);
-
-  // Thông tin
-  display->setTextSize(1);
-  snprintf(buf, sizeof(buf), "Level: %3.1f cm", waterLevel);
-  display->setCursor(0, 21); 
-  display->println(buf);
-
-  snprintf(buf, sizeof(buf), "Dist:  %3.1f cm", distance);
-  display->setCursor(0, 31); 
-  display->println(buf);
-
-  // Status
-  display->setCursor(0, 41);  
-  display->print("Status: ");
-  display->println(status);
-  display->setTextColor(SH110X_WHITE);
-
-  // WiFi
-  display->setCursor(85, 41);
-  if (wifiConnected) {
-    display->print("(");
-    display->print(rssi);
-    display->print(")");
-  } else {
-    display->print("X");
-  }
+  display.setTextSize(1);
+  display.setTextColor(SH110X_WHITE, SH110X_BLACK);
 }
-void OLED_DISPLAY::showTime(int ngay, int thang, int gio, int phut){
-  // hiển thị thời gian theo thời gian thực 
-  String s_time = "";
 
-  String s_Gio, s_Phut, s_Ngay, s_Thang;
+void OledDisplay::render(float levelCm, float percent, float distanceCm, const char *status,
+                         bool wifiConnected, int rssi, const DateTime *time) {
+  if (!found) return;
 
-    
-  if(ngay < 10){
-    s_Ngay = "0"+ String(ngay);
-  }
-  else{
-    s_Ngay = String(ngay);
-  }
+  display.clearDisplay();
+  drawLevelBar(percent);
 
-  if(thang < 10){
-    s_Thang = "0"+ String(thang);
-  }
-  else{
-    s_Thang = String(thang);
-  }
+  char buf[24];
+  snprintf(buf, sizeof(buf), "Level: %3.1f cm", levelCm);
+  display.setCursor(0, 21);
+  display.println(buf);
 
-  if(gio < 10){
-    s_Gio = "0"+ String(gio);
-  }
-  else{
-    s_Gio = String(gio);
-  }
+  snprintf(buf, sizeof(buf), "Dist:  %3.1f cm", distanceCm);
+  display.setCursor(0, 31);
+  display.println(buf);
 
-  if(phut < 10){
-    s_Phut = "0"+ String(phut);
-  }
-  else{
-    s_Phut = String(phut);
+  display.setCursor(0, 41);
+  display.print("Status: ");
+  display.println(status);
+
+  display.setCursor(85, 41);
+  if (wifiConnected) {
+    snprintf(buf, sizeof(buf), "(%d)", rssi);
+    display.print(buf);
+  } else {
+    display.print("X");
   }
 
-  s_time = s_Gio + ":" + s_Phut + " " + s_Ngay + "/" + s_Thang;
-  display->setCursor(30, 54);
-  
-  display->println(s_time);
+  if (time != nullptr) {
+    snprintf(buf, sizeof(buf), "%02u:%02u %02u/%02u",
+             time->hour, time->minute, time->day, time->month);
+  } else {
+    snprintf(buf, sizeof(buf), "--:-- --/--");
+  }
+  display.setCursor(30, 54);
+  display.println(buf);
 
-  display->display();
+  display.display();
 }

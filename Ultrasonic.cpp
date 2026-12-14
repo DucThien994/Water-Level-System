@@ -1,12 +1,7 @@
 #include "Ultrasonic.h"
 
-// hàm cấu hình cho các chân của cảm biến
-Ultrasonic::Ultrasonic(int trig, int echo) {
-  trigPin = trig;
-  echoPin = echo;
-}
+Ultrasonic::Ultrasonic(uint8_t trig, uint8_t echo) : trigPin(trig), echoPin(echo) {}
 
-// hàm khởi tạo cho cảm biến 
 void Ultrasonic::begin() {
   pinMode(trigPin, OUTPUT);
   pinMode(echoPin, INPUT);
@@ -15,52 +10,50 @@ void Ultrasonic::begin() {
   Serial.println("Ultrasonic sensor initialized");
 }
 
-// hàm đọc dữ liệu và biến đổi dữ liệu của cảm biến 
-float Ultrasonic::readWaterLevel(float maxDepth) {
-
-  // kích hoạt sr04m hoạt động
+bool Ultrasonic::readDistanceCm(float &distanceCm) {
+  // 10 us trigger pulse
   digitalWrite(trigPin, LOW);
-  delayMicroseconds(2); // 2ms
+  delayMicroseconds(2);
   digitalWrite(trigPin, HIGH);
-  delayMicroseconds(10);// 10ms
+  delayMicroseconds(10);
   digitalWrite(trigPin, LOW);
 
-  //tránh treo khi không có tín hiệu phản hồi cho SR04M (khoảng cách quá xa)
-  unsigned long timeout = micros() + 40000; // 40ms timeout
-  unsigned long startTime = 0;
-  unsigned long endTime = 0;
-
-  // Chờ ECHO HIGH
-  while (digitalRead(echoPin) == LOW && micros() < timeout);
-  if (micros() >= timeout) return -1;
-  startTime = micros();
-
-  // Chờ ECHO LOW
-  while (digitalRead(echoPin) == HIGH && micros() < timeout);
-  if (micros() >= timeout) return -1;
-  endTime = micros();
-
-  long duration = endTime - startTime;
-  if (duration <= 0 || duration > 35000) return -1;
-
-  /*
-  công thức tính khoảng cách từ cảm biến đến mặt nước 
-  2S = v*t 
-  S = (v*t)/2 
-  v tốc độ âm thanh 
-  t là thời gian đi và về của cảm biến
-  */
-  float distance = duration * 0.0343 / 2.0;
-  
-  // lọc nhiễu 
-  static float lastValid = 100.0;
-  if (distance > 2 && distance < 400) {
-    lastValid = distance;
+  // Timeouts compare elapsed time with unsigned subtraction, so they stay
+  // correct when the 32-bit micros() counter wraps (every ~71.6 minutes).
+  const uint32_t waitStart = micros();
+  while (digitalRead(echoPin) == LOW) {
+    if ((uint32_t)(micros() - waitStart) >= ECHO_TIMEOUT_US) return false;  // no echo started
   }
-  
-  float waterLevel = 150.0 - lastValid; // Chiều cao cảm biến
-  if (waterLevel < 0) waterLevel = 0;
-  if (waterLevel > maxDepth) waterLevel = maxDepth;
 
-  return waterLevel;
+  const uint32_t echoStart = micros();
+  while (digitalRead(echoPin) == HIGH) {
+    if ((uint32_t)(micros() - echoStart) >= ECHO_TIMEOUT_US) return false;  // echo never ended
+  }
+  const uint32_t durationUs = micros() - echoStart;
+
+  // distance = (speed of sound * round-trip time) / 2, with 0.0343 cm/us at ~20 C
+  const float distance = durationUs * 0.0343f / 2.0f;
+  if (distance < MIN_DISTANCE_CM || distance > MAX_DISTANCE_CM) return false;
+
+  distanceCm = distance;
+  return true;
+}
+
+float MedianFilter5::update(float sample) {
+  window[next] = sample;
+  next = (next + 1) % SIZE;
+  if (count < SIZE) count++;
+
+  // Insertion sort on a copy: at most 5 elements, cheap and deterministic.
+  float sorted[SIZE];
+  for (uint8_t i = 0; i < count; i++) {
+    float v = window[i];
+    int8_t j = (int8_t)i - 1;
+    while (j >= 0 && sorted[j] > v) {
+      sorted[j + 1] = sorted[j];
+      j--;
+    }
+    sorted[j + 1] = v;
+  }
+  return sorted[count / 2];
 }

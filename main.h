@@ -1,22 +1,34 @@
 #ifndef MAIN_H
 #define MAIN_H
 
-#define SENSOR_HEIGHT 150.0    // Chiều cao từ đáy bể lên cảm biến (cm)
-#define TANK_HEIGHT 130.0      // Chiều cao bể nước (cm)
-#define TANK_MAX_DEPTH 130.0   // Mức nước tối đa (cm)
+// ---------------- Tank geometry (cm) ----------------
+#define SENSOR_HEIGHT_CM      150.0f  // sensor face to tank bottom
+#define TANK_MAX_DEPTH_CM     130.0f  // maximum water depth
 
-// Ngưỡng cảnh báo
-#define HIGH_WATER_LEVEL 115.0
-#define LOW_WATER_LEVEL 40.0
+// ---------------- Alarm thresholds (cm of water) ----------------
+#define HIGH_WATER_LEVEL_CM   115.0f  // overflow alarm
+#define LOW_WATER_LEVEL_CM     40.0f  // dry-run alarm
+#define ALARM_HYSTERESIS_CM     2.0f  // avoids alarm chatter on a rippling surface
 
-// Chân kết nối
-#define TRIG_PIN 27
-#define ECHO_PIN 26
-#define ALERT_LED_PIN 14
-#define Emitter 12
-void KhoiTaoHeThong();
-void main_loop();
-void VTaskWifi(void *pvParameters);
-void handle_Readings();
+// ---------------- Sensor fault handling ----------------
+#define SENSOR_FAULT_COUNT        3   // consecutive failed readings before SENSOR FAULT
+
+// ---------------- Timing ----------------
+#define SAMPLE_PERIOD_MS        500   // ultrasonic sample + OLED refresh period (Core 1)
+#define NET_TASK_PERIOD_MS      500   // Wi-Fi / NTP task period (Core 0)
+#define WIFI_RETRY_PERIOD_MS  10000   // minimum time between reconnect attempts
+#define WIFI_BOOT_TIMEOUT_MS  10000   // first connection attempt in setup()
+
+// ---------------- Pins (ESP32 GPIO) ----------------
+#define TRIG_PIN        27   // ultrasonic TRIG
+#define ECHO_PIN        26   // ultrasonic ECHO
+#define ALERT_LED_PIN   14   // alarm LED
+#define OUTPUT_PIN      13   // transistor base: alarm output
+#define EMITTER_PIN     12   // held LOW: return path for the transistor emitter
+#define SDA_PIN         33   // OLED I2C SDA
+#define SCL_PIN         32   // OLED I2C SCL
+
+void system_init();
+void system_loop();
 
 #endif

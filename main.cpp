@@ -1,152 +1,193 @@
-#include "main.h"
 #include <Arduino.h>
 #include <Wire.h>
+#include <WebServer.h>
 
+#include "main.h"
 #include "WIFI.h"
 #include "Ultrasonic.h"
 #include "oled.h"
-#include "RTC.h"
+#include "NtpTime.h"
 #include "Website.h"
 
-#define CORE_0 0
-#define CORE_1 1
+// ======================= Task layout =======================
+// Core 0 - netTask:     Wi-Fi health, reconnect, RSSI, NTP sync (may block ~1 s)
+// Core 1 - Arduino loop: ultrasonic sampling, alarm logic, OLED, HTTP requests
+// The only data crossing cores is NetStatus, guarded by netMutex.
+static const BaseType_t NET_CORE = 0;
+static const uint32_t NET_TASK_STACK = 8192;
+static const UBaseType_t NET_TASK_PRIORITY = 1;
 
-#define SDA_PIN 33  //21
-#define SCL_PIN 32  //22
-#define Transitor_Base 13
+enum class LevelStatus { NORMAL, HIGH_LEVEL, LOW_LEVEL, SENSOR_FAULT };
 
-// Khai báo object cúa class
-WIFI_MANAGER wifi;
-Ultrasonic sensor(TRIG_PIN, ECHO_PIN);
-OLED_DISPLAY oled;
-RTC rtc;
-ThoiGian dt;
+struct NetStatus {
+  bool connected;
+  int rssi;
+  bool timeValid;
+  DateTime time;
+};
 
-// global var
+// ---------------- Objects ----------------
+static WifiConnection wifi;
+static NtpTime ntp;
+static Ultrasonic sensor(TRIG_PIN, ECHO_PIN);
+static MedianFilter5 levelFilter;
+static OledDisplay oled;
+static WebServer server(80);
 
-int RSSI_num;
-float mucNuoc;
-bool LED_state;
-String WiFi_status;
-String status = "NORMAL";
-float percent;
+// ---------------- Shared between cores (guarded by netMutex) ----------------
+static SemaphoreHandle_t netMutex = nullptr;
+static NetStatus netShared = {};
 
-static unsigned long lastSensorUpdate = 0;
-static unsigned long lastTimeUpdate = 0;
+// ---------------- Core 1 state (loop + HTTP handlers only) ----------------
+static LevelStatus status = LevelStatus::NORMAL;
+static float levelCm = 0.0f;
+static float percent = 0.0f;
+static bool alarmOn = false;
+static uint8_t failedReadings = 0;
+static uint32_t lastSampleMs = 0;
 
-
-TaskHandle_t run_wifi;
-
-WebServer server(80);
-
-void handle_Readings() {
-  String data = String(percent, 1) + "," + (LED_state ? "ON" : "OFF") + "," + status;
-  server.send(200, "text/plain", data);
-}
-
-void VTaskWifi(void *pvParameters) {
-
-  const TickType_t RUN_PERIOD_TICKS = pdMS_TO_TICKS(500);
-
-  for (;;) {
-    if (WiFi.status() != WL_CONNECTED) {
-      Serial.println("Reconnecting WiFi...");
-      wifi.KetNoiWiFi(20);
-    }
-
-    RSSI_num = wifi.TinhDoManhCuaWiFi();
-    rtc.LayThoiGianTuServer();
-    rtc.HienThiThoiGianSerial();
-
-    vTaskDelay(RUN_PERIOD_TICKS);
+static const char *statusText(LevelStatus s) {
+  switch (s) {
+    case LevelStatus::HIGH_LEVEL:   return "HIGH";
+    case LevelStatus::LOW_LEVEL:    return "LOW";
+    case LevelStatus::SENSOR_FAULT: return "FAULT";
+    default:                        return "NORMAL";
   }
 }
-void KhoiTaoHeThong() {
+
+static Telemetry currentTelemetry() {
+  return Telemetry{percent, alarmOn, statusText(status)};
+}
+
+// Threshold check with hysteresis: an alarm clears only after the level has
+// moved ALARM_HYSTERESIS_CM back inside the normal band.
+static LevelStatus evaluateLevel(float level, LevelStatus previous) {
+  if (level >= HIGH_WATER_LEVEL_CM) return LevelStatus::HIGH_LEVEL;
+  if (level <= LOW_WATER_LEVEL_CM) return LevelStatus::LOW_LEVEL;
+  if (previous == LevelStatus::HIGH_LEVEL && level > HIGH_WATER_LEVEL_CM - ALARM_HYSTERESIS_CM)
+    return LevelStatus::HIGH_LEVEL;
+  if (previous == LevelStatus::LOW_LEVEL && level < LOW_WATER_LEVEL_CM + ALARM_HYSTERESIS_CM)
+    return LevelStatus::LOW_LEVEL;
+  return LevelStatus::NORMAL;
+}
+
+static void applyOutputs(LevelStatus s) {
+  switch (s) {
+    case LevelStatus::HIGH_LEVEL:
+    case LevelStatus::LOW_LEVEL:
+      alarmOn = true;
+      digitalWrite(ALERT_LED_PIN, HIGH);
+      digitalWrite(OUTPUT_PIN, HIGH);
+      break;
+    case LevelStatus::SENSOR_FAULT:
+      // Blink the LED to show a sensor problem; keep the output off so a lost
+      // echo is never mistaken for an empty tank (false dry-run alarm).
+      alarmOn = !alarmOn;
+      digitalWrite(ALERT_LED_PIN, alarmOn ? HIGH : LOW);
+      digitalWrite(OUTPUT_PIN, LOW);
+      break;
+    default:
+      alarmOn = false;
+      digitalWrite(ALERT_LED_PIN, LOW);
+      digitalWrite(OUTPUT_PIN, LOW);
+      break;
+  }
+}
+
+// ======================= Core 0: network task =======================
+static void netTask(void *) {
+  TickType_t lastWake = xTaskGetTickCount();
+  for (;;) {
+    wifi.maintain(WIFI_RETRY_PERIOD_MS);
+
+    NetStatus local = {};
+    local.connected = wifi.isConnected();
+    local.rssi = wifi.rssi();
+    if (local.connected) ntp.update();
+    local.timeValid = ntp.read(local.time);
+
+    if (xSemaphoreTake(netMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+      netShared = local;
+      xSemaphoreGive(netMutex);
+    }
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(NET_TASK_PERIOD_MS));
+  }
+}
+
+static NetStatus readNetStatus() {
+  NetStatus copy = {};
+  if (xSemaphoreTake(netMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+    copy = netShared;
+    xSemaphoreGive(netMutex);
+  }
+  return copy;
+}
+
+// ======================= Setup =======================
+void system_init() {
   Serial.begin(115200);
-  Wire.begin(SDA_PIN, SCL_PIN);
-  Wire.setClock(400000);
+  Serial.println(F("\n=== SMART WATER LEVEL MONITOR ==="));
 
   pinMode(ALERT_LED_PIN, OUTPUT);
+  pinMode(OUTPUT_PIN, OUTPUT);
+  pinMode(EMITTER_PIN, OUTPUT);
   digitalWrite(ALERT_LED_PIN, LOW);
+  digitalWrite(OUTPUT_PIN, LOW);
+  digitalWrite(EMITTER_PIN, LOW);
 
-  pinMode(Transitor_Base, OUTPUT);
-  pinMode(Emitter, OUTPUT);
-
-  Serial.println(F("\n=== SMART WATER LEVEL MONITOR ==="));
-  Serial.println("--- System Initialization ---");
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(400000);  // I2C Fast-mode
 
   Serial.println("1. Connecting WiFi...");
-  wifi.KetNoiWiFi(10000);
+  wifi.begin(WIFI_BOOT_TIMEOUT_MS);
 
-  Serial.println("2. Initializing sensor and led...");
+  Serial.println("2. Initializing OLED and sensor...");
   oled.begin();
   sensor.begin();
 
-  Serial.println("3. Initializing RTC...");
-  rtc.KhoiTaoRTC();
+  Serial.println("3. Initializing NTP...");
+  ntp.begin();
 
-  Serial.println("4. All components initialized");
-  Serial.println(F("=== SYSTEM READY - OLED + WIFI + ULTRASONIC ==="));
+  netMutex = xSemaphoreCreateMutex();
+  configASSERT(netMutex != nullptr);
+  xTaskCreatePinnedToCore(netTask, "netTask", NET_TASK_STACK, nullptr,
+                          NET_TASK_PRIORITY, nullptr, NET_CORE);
 
-  xTaskCreatePinnedToCore(VTaskWifi, "Task Run WIFI", 10000, NULL, 0, &run_wifi, CORE_0);
-
-  server.on("/", []() {
-    // Khi client kết nối, hàm này được gọi, và các giá trị global hiện tại
-    // sẽ được truyền vào handle_OnConnect
-    handle_OnConnect(percent, LED_state, status);
-  });
-  server.on("/readings", handle_Readings);
-  server.onNotFound(handle_NotFound);
-  server.begin();
-  Serial.println("HTTP Server started.");
+  web_begin(server, currentTelemetry);
+  Serial.println(F("=== SYSTEM READY ==="));
 }
 
-void main_loop() {
+// ======================= Core 1: main loop =======================
+void system_loop() {
   server.handleClient();
-  digitalWrite(Emitter, LOW);
 
-  if (millis() - lastSensorUpdate >= 500) {
-    Serial.println(WiFi.localIP());
-    // Đọc mức nước
-    mucNuoc = sensor.readWaterLevel(TANK_MAX_DEPTH);
-    if (mucNuoc < 0) mucNuoc = 0;
-    if (mucNuoc > TANK_MAX_DEPTH) mucNuoc = TANK_MAX_DEPTH;
+  const uint32_t now = millis();
+  if ((uint32_t)(now - lastSampleMs) < SAMPLE_PERIOD_MS) return;
+  lastSampleMs = now;
 
-    // Tính khoảng cách và phần trăm
-    float distance = 150.0 - mucNuoc;  // Cảm biến cao 150cm
-    percent = (mucNuoc / TANK_MAX_DEPTH) * 100.0;
-
-    // Xác định trạng thái
-    if (mucNuoc > HIGH_WATER_LEVEL) {
-      status = "HIGH";
-      digitalWrite(ALERT_LED_PIN, HIGH);
-      LED_state = true;
-      digitalWrite(Transitor_Base, HIGH);
-
-    } else if (mucNuoc < LOW_WATER_LEVEL) {
-      status = "LOW";
-      digitalWrite(ALERT_LED_PIN, HIGH);
-      LED_state = true;
-      digitalWrite(Transitor_Base, HIGH);
-    } else {
-      LED_state = false;
-      status = "NORMAL";
-      digitalWrite(ALERT_LED_PIN, LOW);
-      digitalWrite(Transitor_Base, LOW);
+  float distanceCm;
+  if (sensor.readDistanceCm(distanceCm)) {
+    failedReadings = 0;
+    float level = SENSOR_HEIGHT_CM - levelFilter.update(distanceCm);
+    levelCm = constrain(level, 0.0f, TANK_MAX_DEPTH_CM);
+    percent = levelCm / TANK_MAX_DEPTH_CM * 100.0f;
+    status = evaluateLevel(levelCm, status == LevelStatus::SENSOR_FAULT ? LevelStatus::NORMAL : status);
+  } else if (failedReadings < SENSOR_FAULT_COUNT) {
+    failedReadings++;  // tolerate a few lost echoes, keep the last good level
+    if (failedReadings == SENSOR_FAULT_COUNT) {
+      status = LevelStatus::SENSOR_FAULT;
+      levelFilter.reset();  // start fresh once the sensor recovers
     }
-
-    // Hiển thị Serial ========================================
-    Serial.print("MUC NUOC: ");
-    Serial.print(mucNuoc, 1);
-    Serial.print("cm | ");
-    Serial.print(percent, 1);
-    Serial.print("% | STATUS: ");
-    Serial.println(status);
-
-    // Hiển thị OLED
-    oled.showWaterLevel(mucNuoc, percent, distance, WiFi.status() == WL_CONNECTED, RSSI_num, status);
-    oled.showTime(dt.Ngay, dt.Thang, dt.Gio, dt.Phut);
-
-    lastSensorUpdate = millis();
   }
+  applyOutputs(status);
+
+  const NetStatus net = readNetStatus();
+  const float shownDistance = SENSOR_HEIGHT_CM - levelCm;
+
+  Serial.printf("LEVEL: %.1f cm | %.1f%% | STATUS: %s | WiFi: %s (%d dBm)\n",
+                levelCm, percent, statusText(status),
+                net.connected ? "OK" : "DOWN", net.rssi);
+
+  oled.render(levelCm, percent, shownDistance, statusText(status),
+              net.connected, net.rssi, net.timeValid ? &net.time : nullptr);
 }

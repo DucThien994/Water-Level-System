@@ -1,10 +1,9 @@
 #include "main.h"
 
 void setup() {
-  KhoiTaoHeThong();
+  system_init();
 }
 
-// main
 void loop() {
-  main_loop();
+  system_loop();
 }

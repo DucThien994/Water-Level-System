@@ -1,151 +1,122 @@
 #include "Website.h"
 
-void handle_OnConnect(float waterlevel, bool LED, String waterstatus) {
-    server.send(200, "text/html", SendHTML(waterlevel, LED, waterstatus));
+static WebServer *srv = nullptr;
+static TelemetryProvider getTelemetry = nullptr;
+
+static const char *statusColor(const char *status) {
+  return strcmp(status, "NORMAL") == 0 ? "green" : "orange";
 }
-void handle_NotFound() {
-    server.send(404, "text/plain", "Not found");
+
+static String buildPage(const Telemetry &t) {
+  const char *ledState = t.alarm ? "ON" : "OFF";
+  const char *ledColor = t.alarm ? "#cf5953" : "green";
+
+  String p;
+  p.reserve(4096);
+  p += "<!DOCTYPE html><html><head>";
+  p += "<title>Water Monitoring System</title>";
+  p += "<meta name='viewport' content='width=device-width,initial-scale=1.0'>";
+  p += "<link href='https://fonts.googleapis.com/css?family=Open+Sans:300,400,600' rel='stylesheet'>";
+  p += "<link rel='stylesheet' href='https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css'>";
+
+  p += "<style>";
+  p += "html{font-family:'Open Sans',sans-serif;display:block;margin:0 auto;text-align:center;color:#444;}";
+  p += "body{margin:10px;}";
+  p += "h1{margin:20px auto 10px;color:#007bff;}";
+  p += "h3{margin:10px auto 20px;}";
+  p += ".side-by-side{display:table-cell;vertical-align:middle;position:relative;}";
+  p += ".text{font-weight:600;font-size:19px;width:200px;}";
+  p += ".reading{font-weight:300;font-size:50px;padding-right:25px;}";
+  p += ".water-level .reading{color:#3B97D3;}";
+  p += ".superscript{font-size:17px;font-weight:600;position:absolute;top:10px;}";
+  p += ".data{padding:15px;border-bottom:1px solid #eee;}";
+  p += ".container{display:table;margin:20px auto;border:3px solid #007bff;border-radius:10px;background-color:#f9f9f9;}";
+  p += ".icon{width:65px;text-align:center;}";
+  p += "</style></head><body>";
+
+  p += "<h1>Water Monitoring System</h1>";
+  p += "<h3>Current Status - Web server IP</h3>";
+  p += "<div class='sub-header'>";
+  p += "<img width='400px' height='300px' src='https://accautomation.ca/wp-content/uploads/2019/10/Click-PLC-PID-using-Factory-IO-010-min.jpg'>";
+  p += "</div>";
+
+  p += "<div class='container'>";
+
+  // Card 1: water level (%)
+  p += "<div class='data water-level'>";
+  p += "<div class='side-by-side icon'><i class='fas fa-water fa-3x' style='color:#3B97D3;'></i></div>";
+  p += "<div class='side-by-side text'>Water Level</div>";
+  p += "<div class='side-by-side reading'>" + String(t.percent, 1) + "<span class='superscript'>%</span></div>";
+  p += "</div>";
+
+  // Card 2: alarm LED state
+  p += "<div class='data led-state'>";
+  p += "<div class='side-by-side icon'><i id='led-icon' class='fas fa-lightbulb fa-3x' style='color:";
+  p += ledColor;
+  p += ";'></i></div>";
+  p += "<div class='side-by-side text'>LED Status</div>";
+  p += "<div id='led-reading' class='side-by-side reading' style='color:";
+  p += ledColor;
+  p += ";'>";
+  p += ledState;
+  p += "</div></div>";
+
+  // Card 3: water status
+  p += "<div class='data water-status'>";
+  p += "<div class='side-by-side icon'><i id='status-icon' class='fas fa-jar fa-3x' style='color:";
+  p += statusColor(t.status);
+  p += ";'></i></div>";
+  p += "<div class='side-by-side text'>Water Status</div>";
+  p += "<div id='status-reading' class='side-by-side reading' style='color:";
+  p += statusColor(t.status);
+  p += ";'>";
+  p += t.status;
+  p += "</div></div>";
+
+  p += "</div>";  // container
+
+  // Live update: poll /readings every 500 ms (AJAX), no page reload.
+  p += "<script>";
+  p += "function upd(){var x=new XMLHttpRequest();";
+  p += "x.onreadystatechange=function(){if(this.readyState==4&&this.status==200){";
+  p += "var r=this.responseText.split(',');";
+  p += "document.querySelector('.water-level .reading').innerHTML=r[0]+\"<span class='superscript'>%</span>\";";
+  p += "var lc=(r[1]=='ON')?'#cf5953':'green';";
+  p += "var lr=document.getElementById('led-reading');lr.innerHTML=r[1];lr.style.color=lc;";
+  p += "document.getElementById('led-icon').style.color=lc;";
+  p += "var sc=(r[2]=='NORMAL')?'green':'orange';";
+  p += "var sr=document.getElementById('status-reading');sr.innerHTML=r[2];sr.style.color=sc;";
+  p += "document.getElementById('status-icon').style.color=sc;";
+  p += "}};x.open('GET','/readings',true);x.send();}";
+  p += "setInterval(upd,500);";
+  p += "</script></body></html>";
+  return p;
 }
 
-String SendHTML(float waterlevel, bool LED, String waterstatus){
-    String LED_state;
-    String LED_color;
-    
-    
-    if(LED == true){
-        LED_state = "ON"; 
-    }
-    else{
-        LED_state = "OFF"; 
-    }
-    
-    if(LED_state == "ON") LED_color = "#cf5953";
-    else LED_color = "green"; 
+static void handleRoot() {
+  srv->send(200, "text/html", buildPage(getTelemetry()));
+}
 
-    String ptr = "<!DOCTYPE html>";
-    ptr += "<html>";
-    ptr += "<head>";
+static void handleReadings() {
+  const Telemetry t = getTelemetry();
+  String data = String(t.percent, 1);
+  data += ',';
+  data += t.alarm ? "ON" : "OFF";
+  data += ',';
+  data += t.status;
+  srv->send(200, "text/plain", data);
+}
 
-    ptr += "<title>";
-    ptr += "Water Monitoring System";
-    ptr += "</title>";
+static void handleNotFound() {
+  srv->send(404, "text/plain", "Not found");
+}
 
-    ptr += "<meta name='viewport' content='width=device-width,initial-scale=1.0'>";
-    ptr += "<link href='https://fonts.googleapis.com/css?family=Open+Sans:300,400,600' rel='stylesheet'>";
-    ptr += "<link rel='stylesheet' href='https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css'>";
-    ptr += "<meta http-equiv='refresh' content='5'>"; 
-    ptr += "</head>";
-
-    // 2. Phần STYLE
-    ptr += "<style>";
-    ptr += "html {font-family: 'Open Sans', sans-serif; display:block; margin:0px auto; text-align:center; color:#444444;}";
-    ptr += "body{margin: 10px;}";
-    ptr += "h1 {margin: 20px auto 10px; color: #007bff;}"; 
-    ptr += "h3 {margin: 10px auto 20px;}";
-
-    ptr += ".side-by-side{display: table-cell; vertical-align: middle; position: relative;}";
-    ptr += ".text{font-weight: 600;font-size: 19px;width: 200px;}";
-    ptr += ".reading{font-weight: 300;font-size: 50px;padding-right: 25px;}";
-
-    // Định dạng màu cho từng chỉ số
-    ptr += ".waterlevel .reading{color: #3B97D3;}"; 
-    ptr += ".LED .reading{color: " + LED_color + ";}"; // Dùng biến đã được sửa tên
-    ptr += ".waterstatus .reading{color: ";
-    ptr += (waterstatus == "NORMAL" ? "green" : "orange"); 
-    ptr += ";}";
-
-    ptr += ".status{padding: 30px;} ";
-
-    ptr += ".superscript{font-size: 17px;font-weight: 600;position: absolute;top: 10px;}";
-    ptr += ".data{padding: 15px; border-bottom: 1px solid #eee;}"; 
-    ptr += ".container{display: table;margin: 20px auto; border: 3px solid #007bff; border-radius: 10px; background-color: #f9f9f9;}";
-    ptr += ".icon{width:65px; text-align: center;}";
-
-    ptr += "</style>";
-
-    // 3. phần body và khối dữ liệu chính
-    ptr += "<body>";
-
-    // Header chính và hình ảnh
-    ptr += "<h1>Water Monitoring System</h1>";
-    ptr += "<h3>Current Status - Web server IP</h3>";
-
-    // Ảnh minh họa hệ thống điều khiển mực nước
-    ptr += "<div class='sub-header'>";
-    ptr += "<img width='400px' height='300px' src='https://accautomation.ca/wp-content/uploads/2019/10/Click-PLC-PID-using-Factory-IO-010-min.jpg'>";
-    ptr += "</div>";
-
-    ptr += "<div class='container'>";
-
-    // --- KHỐI DỮ LIỆU 1: MỰC NƯỚC (Water_Level) ---
-    ptr += "<div class='data water-level'>";
-    ptr += "<div class='side-by-side icon'><i class='fas fa-water fa-3x' style='color:#3B97D3;'></i></div>";
-    ptr += "<div class='side-by-side text'>Water Level</div>";
-    ptr += "<div class='side-by-side reading'>";
-    ptr += String(waterlevel, 1); 
-    ptr += "<span class='superscript'>%</span></div>";
-    ptr += "</div>";
-
-    // --- KHỐI DỮ LIỆU 2: TRẠNG THÁI LED (LED_status) ---
-    ptr += "<div class='data led-state'>";
-    ptr += "<div class='side-by-side icon'><i class='fas fa-lightbulb fa-3x' style='color:" + LED_color + ";'></i></div>";
-    ptr += "<div class='side-by-side text'>LED Status</div>";
-    ptr += "<div class='side-by-side reading'>";
-    ptr += LED_state;
-    ptr += "</div>";
-    ptr += "</div>";
-
-    // --- KHỐI DỮ LIỆU 3: TRẠNG THÁI WIFI (WiFi_status) ---
-    ptr += "<div class='side-by-side icon'><div class='data water-status'>";
-    ptr += "<div class='fas fa-jar fa-3x' style='color:";
-
-    ptr += (waterstatus == "NORMAL" ? "green" : "orange"); 
-    ptr += ";'></i></div>";
-    ptr += "<div class='side-by-side text status'>";
-    ptr += "Water Status";
-    ptr += "</div>";
-
-    ptr += "<div class='side-by-side reading'>";
-    ptr += waterstatus;
-    ptr += "</div>";
-
-    ptr += "</div>";
-
-    ptr += "</div>"; 
-
-    ptr += "<script>";
-    ptr += "setInterval(function(){";
-    
-    // 1. Tạo đối tượng XMLHttpRequest
-    ptr += "var xhttp = new XMLHttpRequest();";
-    
-    // 2. Định nghĩa hàm xử lý khi có phản hồi từ server
-    ptr += "xhttp.onreadystatechange = function(){";
-    ptr += "if (this.readyState == 4 && this.status == 200){";
-    
-    // Dữ liệu trả về (responseText) phải là một chuỗi định dạng CSV: waterlevel, LED_state, waterstatus
-    ptr += "var readings = this.responseText.split(',');";
-    
-    // Cập nhật giá trị Mực nước (Water Level)
-    ptr += "document.getElementsByClassName('water-level')[0].getElementsByClassName('reading')[0].innerHTML = readings[0] + \"<span class='superscript'>%</span>\";";
-    
-    // Cập nhật trạng thái LED
-    ptr += "document.getElementsByClassName('led-state')[0].getElementsByClassName('reading')[0].innerHTML = readings[1];";
-    
-    // Cập nhật Trạng thái Nước (Water Status)
-    ptr += "document.getElementsByClassName('water-status')[0].getElementsByClassName('reading')[0].innerHTML = readings[2];";
-    
-    ptr += "}";
-    ptr += "};";
-    
-    // 3. Mở kết nối GET tới endpoint /readings và gửi request
-    ptr += "xhttp.open(\"GET\", \"/readings\", true);";
-    ptr += "xhttp.send();";
-    
-    
-    ptr += "}, 500);"; 
-    ptr += "</script>";
-    ptr += "</body>";
-    ptr += "</html>";
-    return ptr;
+void web_begin(WebServer &server, TelemetryProvider provider) {
+  srv = &server;
+  getTelemetry = provider;
+  server.on("/", handleRoot);
+  server.on("/readings", handleReadings);
+  server.onNotFound(handleNotFound);
+  server.begin();
+  Serial.println("HTTP server started");
 }
